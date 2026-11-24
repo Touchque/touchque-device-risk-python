@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to this project will be documented in this file. The
+format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.0.0] — 2026-11-24
+
+### Added
+- **Touchque Device Risk as its own SDK** (PyPI `touchque-device-risk`, `import touchque_device_risk`). `TouchqueDeviceRisk(Config(api_key=..., api_secret=..., base_url=..., timeout=...))` (or `TQ_API_KEY`, `TQ_API_SECRET`, `TQ_API_URL` from the environment) with its own signed client: the same HMAC-SHA256 request signing, headers, timeout, plaintext-http refusal and exceptions as the `touchque` SDK (`TouchqueAPIException`, `TouchqueFeatureException` and its three subclasses, `TouchqueNetworkException`, `TouchqueConfigException`). It does not depend on `touchque-authenticator`. The `User-Agent` is `touchque-device-risk-python/1.0.0`.
+- `check(request_id, event='sign_in', external_username=None, client_ip=None, device_risk=None)` (`POST /device-risk/check`), `get_event(request_id)` (`GET /device-risk/events/{requestId}`) and `search_events(...)` (`GET /device-risk/events`), with the behaviour and validation they had as `client.device_risk` in `touchque` 5.x; `parse_device_risk_check`, `DEVICE_RISK_EVENTS`, `DEVICE_RISK_REPORTS`.
+- **`activity(type, *, request_id=None, visitor_id=None, client_ip=None, external_username=None, outcome=None, card=None, phone=None, path=None)`** (`POST /device-risk/activity`): what a visitor did that your server saw (`payment_attempt`, `login_failed`, `not_found`, `forbidden`, `otp_sent`, `code_failed`). Returns `{ recorded, visitorId, pathClass?, signals }` with the abuse codes it raised (`abuse_card_testing`, `abuse_card_shared`, `abuse_login_failures`, `abuse_probing`, `abuse_otp_pumping`, `abuse_code_guessing`). A card is `{'bin', 'last4'}` only: a card number in any field of `card` raises `TouchqueConfigException` before anything is sent, and no other key of the card mapping is sent. `parse_device_risk_activity`, `DEVICE_RISK_ACTIVITY_TYPES`, `DEVICE_RISK_ACTIVITY_OUTCOMES`, `DEVICE_RISK_PATH_CLASSES`, `DEVICE_RISK_ABUSE_SIGNALS`.
+- The `check()` answer carries `accountDevice` (`status` `known` | `likely` | `new` | `first`, `visitorId`, `since`) and `suspect` (the suspect score in shadow: `score` 0-100, `band`, `wouldDo`, `mode: 'shadow'`, `reasons` with `code`, `points`, `by`, `text`), `None` when the server leaves them out; `get_event()` and `search_events()` items pass them through. `DEVICE_RISK_MATCHED_BY` lists `fpc` (the first-party cookie). The `bot` dict is documented with `type`, `tools`, `agent` and `input`.
+- `DeviceRiskWebhookEvents` (`DEVICE_RISK_SIGNAL`, `DEVICE_RISK_ALERT`), moved from `WebhookEvents` of the `touchque` SDK.
