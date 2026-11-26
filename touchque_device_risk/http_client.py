@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from .config import Config
 from .exceptions import TouchqueNetworkException, api_exception
 
-SDK_VERSION = '1.0.0'
+SDK_VERSION = '1.1.0'
 
 
 def _query_value(value: Any) -> Any:

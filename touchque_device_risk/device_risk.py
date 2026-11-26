@@ -26,6 +26,7 @@ tag, or with it blocked, only gets the visitor a step-up.
 import re
 from typing import Any, Dict, Mapping, Optional
 
+from .bot_check import BotCheckHeaders, BotCheckResult, asgi_request, bot_check_body, parse_device_risk_bot_check, wsgi_request
 from .exceptions import TouchqueConfigException
 from .http_client import HttpClient
 
@@ -45,6 +46,11 @@ DEVICE_RISK_PATH_CLASSES = ('admin', 'wordpress', 'secrets', 'source', 'db_admin
 DEVICE_RISK_ABUSE_SIGNALS = (
     'abuse_card_testing', 'abuse_card_shared', 'abuse_login_failures', 'abuse_probing', 'abuse_otp_pumping', 'abuse_code_guessing',
 )
+#: ``network['kind']``: the kind of network the address is on, and the values of ``search_events(network_kind=)``.
+#: An open list: new kinds may be added in minor versions. Absent on older servers.
+DEVICE_RISK_NETWORK_KINDS = (
+    'residential', 'mobile_carrier', 'education', 'business', 'public_wifi', 'hosting', 'proxy', 'vpn', 'tor', 'relay', 'unknown',
+)
 
 _REQUEST_ID = re.compile(r'^dre_[A-Za-z0-9_-]{22}$')
 _BIN = re.compile(r'^[0-9]{6,8}$')
@@ -56,6 +62,18 @@ _CARD_NUMBER_KEYS = ('number', 'pan', 'cardNumber', 'card_number')
 
 def _dict_or_none(value: Any) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
+
+
+_VISITOR_MARKS = ('trusted', 'step_up')
+
+
+def _visitor_of(raw: Any) -> Optional[Dict[str, Any]]:
+    """The visitor as it came; a ``mark`` other than ``trusted`` or ``step_up`` reads as None (no mark applied)."""
+    if not isinstance(raw, dict):
+        return None
+    if 'mark' not in raw:
+        return raw
+    return {**raw, 'mark': raw['mark'] if raw['mark'] in _VISITOR_MARKS else None}
 
 
 def parse_device_risk_check(raw: Any) -> Dict[str, Any]:
@@ -80,22 +98,44 @@ def parse_device_risk_check(raw: Any) -> Dict[str, Any]:
         'requestId': body.get('requestId') if isinstance(body.get('requestId'), str) else None,
         'visitorId': body.get('visitorId') if isinstance(body.get('visitorId'), str) else None,
         'confidence': body.get('confidence') if isinstance(body.get('confidence'), (int, float)) and not isinstance(body.get('confidence'), bool) else None,
-        # visitor.matchedBy: key, fpc (the first-party cookie), sid, traits or new.
-        'visitor': _dict_or_none(body.get('visitor')),
+        # visitor.matchedBy: key, fpc (the first-party cookie), sid, traits or new. visitor.mark: the mark
+        # actually applied (step_up always, trusted only on a key or id match, never by traits), else None;
+        # visitor.status stays your admin's mark. Absent from older servers.
+        'visitor': _visitor_of(body.get('visitor')),
         'counts': _dict_or_none(body.get('counts')),
-        # The address (never coordinates), the visitor's counts, one answer to "a bot?" (detected | suspected | not_detected).
+        # "network" is passed through as the API answers it: the address as the risk engine saw it (the place,
+        # never coordinates; None without an address): countryCode, region, city, accuracyKm, timeZone, asn,
+        # asnOrg, type (isp | hosting | tor | relay: Apple's iCloud Private Relay | unknown), tor, hosting,
+        # hostingProvider, proxy (on a public proxy list in the last 30 days: context, it counts little; absent on
+        # older servers; the proxy list includes IP2Proxy LITE data available from https://lite.ip2location.com),
+        # timezoneMismatch and, absent on older servers:
+        # - kind (DEVICE_RISK_NETWORK_KINDS, an open list: new values may be added in minor versions), kindSource
+        #   (address | network | mixed | network_open | name) and vpn (a VPN company's own address); None when
+        #   not classified (an identification from before them);
+        # - shared (many browsers used this address on your pages in 24 hours: context only), sharedVisitors24h
+        #   and sharedAccounts24h ("at least": 1, 2, 5, 10, 100 or 1000) and lookAlikeMatching (False: this
+        #   computer was recognised only by its own key, cookie or stored id); None when not counted, or when
+        #   client_ip was another address than the one the browser identified from.
         'network': _dict_or_none(body.get('network')),
+        # The visitor's counts: the risk engine's (accounts, sign-ups, countries, stored-id resets) and Touchque's identifications.
         'velocity': _dict_or_none(body.get('velocity')),
-        # "bot" is passed through as the API answers it: result (detected | suspected | not_detected), reasons
-        # (detected ones first, then suspected: webdriver, headless, pointer_synthetic, zero_window, soft_gpu,
-        # tool_<name>, agent_verified, input_synthetic, agent_pace, cdp, agent_unverified, agent_claimed) and,
-        # on servers since 2026-11-24 (absent on older ones): type (ai_agent: an AI agent or bot by its own
-        # identity, or a pause before every step; automation: a driven browser; script: moved or typed like
-        # software in a browser that shows no driver; or null), tools (automation tools whose marks were on
-        # the page: selenium, playwright, puppeteer, phantomjs, nightmare, headless_chrome), agent (null, or
-        # provider, name, category ai_agent | ai_crawler | search_crawler, identity verified | unverified |
+        # "bot", one answer to "a bot?", is passed through as the API answers it: result (detected | suspected |
+        # not_detected), reasons (detected ones first: webdriver, headless, tool_<name> for each of the tools,
+        # agent_verified; then suspected ones: pointer_synthetic, input_synthetic, agent_pace, zero_window,
+        # headless_window, emulator, cdp, cdp_input (a mouse press with no pressure), input_no_focus (a click or
+        # key into a page that was not in front), insert_text_bulk (text with no key pressed), scripted_click (a
+        # form sent with no click or key), agent_unverified, agent_claimed; soft_gpu only next to another sign)
+        # and, on servers since 2026-11-24 (absent on older ones): type (ai_agent: an AI agent or bot by its own
+        # identity or its marks on the page, or a pause before every step; automation: a driven browser; script:
+        # moved or typed like software in a browser that shows no driver; or null), tools (the automation tools
+        # and AI agents whose marks were on the page: selenium, playwright, puppeteer, phantomjs, nightmare,
+        # headless_chrome and, on servers since 2026-11-25, claude_agent (the Claude app's browser or Claude in
+        # Chrome), comet_agent (Perplexity Comet), genspark_agent, browser_use, stagehand, skyvern), agent (null,
+        # or provider, name, category ai_agent | ai_crawler | search_crawler, identity verified | unverified |
         # claimed: a Web Bot Auth signature checked against the provider's published keys, or the user agent
-        # only) and input (insert_no_keys, uniform_keys, instant_keys, center_press, agent_pace).
+        # only) and input (insert_no_keys, uniform_keys, instant_keys, center_press, agent_pace). The AI agents'
+        # tools and the reasons cdp_input, input_no_focus, insert_text_bulk and scripted_click come from servers
+        # since 2026-11-25 (absent on older ones). New reasons and tools may be added in minor versions.
         'bot': _dict_or_none(body.get('bot')),
         # Once an account is named: did it use this device before? status known | likely | new | first,
         # visitorId (likely: the account's visitor it looks like), since (known: its first identification).
@@ -180,6 +220,13 @@ class DeviceRisk:
         :param client_ip: the end user's address (default: where the browser identified from).
         :param device_risk: instead of request_id, the page's report (``collect()``).
 
+        The answer's ``network`` and ``bot`` come as the API sends them. On
+        servers that send them, ``network['kind']`` (``DEVICE_RISK_NETWORK_KINDS``)
+        is the kind of network the address is on and ``network['shared']``
+        whether many browsers used it on your pages in 24 hours; ``bot['tools']``
+        names the automation tools and AI agents (``claude_agent``,
+        ``comet_agent``...) whose marks were on the page.
+
         Example::
 
             r = device_risk.check(request.form.get('touchque_request_id'), event='sign_up', external_username=email, client_ip=ip)
@@ -203,7 +250,8 @@ class DeviceRisk:
     def search_events(self, from_: Optional[str] = None, to: Optional[str] = None, signal: Optional[str] = None,
                       step_up: Optional[bool] = None, kind: Optional[str] = None, origin: Optional[str] = None,
                       ip: Optional[str] = None, account: Optional[str] = None, visitor_id: Optional[str] = None,
-                      request_id: Optional[str] = None, cursor: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+                      request_id: Optional[str] = None, cursor: Optional[str] = None, limit: Optional[int] = None,
+                      *, network_kind: Optional[str] = None, shared: Optional[bool] = None) -> Dict[str, Any]:
         """Your workspace's identifications, newest first, one page at a time:
         a date range (``from_``/``to``: ``YYYY-MM-DD`` or ISO times; 7 days by
         default, at most 90, within your retention) and any of the filters.
@@ -212,8 +260,17 @@ class DeviceRisk:
         moving the dates. A search that would read too much is a 422
         ``search_too_broad``: narrow the range or add a filter.
 
+        ``network_kind`` (one of ``DEVICE_RISK_NETWORK_KINDS``, sent as
+        ``networkKind``) matches only identifications classified since the
+        kind of network exists: older ones never match. ``shared=True`` finds
+        the identifications whose own address was shared (many browsers on
+        your pages in 24 hours), ``shared=False`` the ones counted and not
+        shared; one that was not counted matches neither. Older servers
+        ignore both.
+
         Returns ``{ events, nextCursor, from, to }``; each event may carry
-        ``suspect`` (the suspect score, shadow).
+        ``suspect`` (the suspect score, shadow) and ``network`` (with
+        ``kind`` and ``shared`` from servers that send them).
 
         Example::
 
@@ -230,11 +287,14 @@ class DeviceRisk:
             raise TouchqueConfigException('device_risk.search_events() limit must be 1 to 100')
         params: Dict[str, Any] = {}
         for key, value in (('from', from_), ('to', to), ('signal', signal), ('kind', kind), ('origin', origin), ('ip', ip),
-                           ('account', account), ('visitorId', visitor_id), ('requestId', request_id), ('cursor', cursor)):
+                           ('account', account), ('visitorId', visitor_id), ('requestId', request_id),
+                           ('networkKind', network_kind), ('cursor', cursor)):
             if isinstance(value, str) and value:
                 params[key] = value
         if isinstance(step_up, bool):
             params['stepUp'] = 'true' if step_up else 'false'
+        if isinstance(shared, bool):
+            params['shared'] = 'true' if shared else 'false'
         if limit is not None:
             params['limit'] = limit
         raw = self._http.get('/device-risk/events', params) or {}
@@ -248,8 +308,10 @@ class DeviceRisk:
 
     def get_event(self, request_id: str) -> Dict[str, Any]:
         """The trusted identification behind a request_id: the visitor, how sure,
-        what the page showed, the risk engine's verdict, ``accountDevice`` and
-        ``suspect`` (from servers that send them). Read-only."""
+        what the page showed, the risk engine's verdict, ``network`` and
+        ``bot`` (the same shape as in ``check``'s answer), ``accountDevice`` and
+        ``suspect`` (from servers that send them). Read-only.
+        ``visitor['mark']`` is the mark actually applied (see ``check``)."""
         if not isinstance(request_id, str) or not _REQUEST_ID.match(request_id):
             raise TouchqueConfigException('device_risk.get_event() needs a request_id (dre_...)')
         return self._http.get(f'/device-risk/events/{request_id}')
@@ -316,3 +378,107 @@ class DeviceRisk:
             if value:
                 payload[key] = value
         return parse_device_risk_activity(self._http.post('/device-risk/activity', payload))
+
+    def bot_check(
+        self,
+        ip: str,
+        headers: BotCheckHeaders,
+        method: Optional[str] = None,
+        url: Optional[str] = None,
+        http_version: Optional[str] = None,
+        tls: Optional[Mapping[str, str]] = None,
+    ) -> BotCheckResult:
+        """Checks one request to your server for bots, for the ones that never
+        run a page's JavaScript (ChatGPT-User, GPTBot, Meta's crawlers, curl,
+        scripts): which bot it is, whether that identity is proven, and what
+        Touchque would do. Touchque answers from its own data and never logs or
+        stores header values; when it cannot check something the answer says
+        so, never a guess. Its own budget per workspace (429 past it).
+
+        What the visitor sent never raises: past 100 headers the rest is left
+        out, a name is cut to 128 characters, a value to 4096, a body over 32 KB
+        has its longest values cut, and ``"truncated": true`` tells Touchque so.
+        Only what your code passes wrong (no address, a wrong shape) raises
+        ``TouchqueConfigException``.
+
+        :param ip: the visitor's IPv4 or IPv6 address, as your server saw it (required).
+        :param headers: the request's headers as [name, value] pairs in the order received (the order is
+            kept; ``[]`` for a request that had none), or a {name: value} mapping (sent as an object:
+            order unknown). A header whose value is None is left out. Authorization, Cookie,
+            Proxy-Authorization, X-Api-Key and Set-Cookie are sent with empty values.
+        :param method: the request's method, e.g. ``GET`` (one that is not 1 to 16 letters is left out).
+        :param url: the URL asked for, or its path. Only the host and the path are sent: never the query string.
+        :param http_version: only when your edge tells you the visitor's HTTP version: ``1.0``, ``1.1``,
+            ``2`` or ``3`` (``HTTP/1.1``, ``h2`` read as those; anything else is left out). Never your
+            server's own protocol: behind a proxy that is the proxy's connection.
+        :param tls: what your edge saw of the visitor's TLS: ``{'ciphers': ..., 'ja4': ...}``; no other key is sent.
+
+        Returns ``{ bot, network, suggestion, rulesVersion }``. ``bot['identity']`` ``unverified`` is a
+        spoofed name: the request claims a bot whose operator publishes a way to check it, and the check
+        failed. ``suggestion`` (``allow``, ``block``, ``challenge``) is advice in shadow: Touchque never
+        enforces it, your code decides. A category or field Touchque adds later comes through as it is.
+
+        Example::
+
+            r = device_risk.bot_check(ip, list(request.headers.items()), method=request.method, url=request.url)
+            if r['bot']['identity'] == 'unverified':
+                log.warning('Spoofed bot: %s (%s)', r['bot']['name'], r['bot']['rule'])
+        """
+        return self._bot_check('bot_check', ip, headers, method, url, http_version, tls)
+
+    def bot_check_wsgi(
+        self,
+        environ: Mapping[str, Any],
+        *,
+        ip: Optional[str] = None,
+        http_version: Optional[str] = None,
+        tls: Optional[Mapping[str, str]] = None,
+    ) -> BotCheckResult:
+        """``bot_check()`` for the request behind a WSGI environ: Flask's
+        ``request.environ``, Django's ``request.META``. The headers go in the
+        environ's order (the order received, on the usual servers), named in
+        lower case (the environ keeps no spelling); the address is
+        ``REMOTE_ADDR``, the URL the host and path. The server's own protocol
+        is not sent: behind a proxy it is the proxy's, not the visitor's.
+
+        :param environ: the WSGI environ.
+        :param ip: the visitor's address when ``REMOTE_ADDR`` is your proxy's (as your proxy reports it).
+        :param http_version: what your edge saw (``1.0``, ``1.1``, ``2``, ``3``), when it tells you.
+        :param tls: what your edge saw: ``{'ciphers': ..., 'ja4': ...}``.
+
+        Example::
+
+            r = device_risk.bot_check_wsgi(request.environ)   # Django: request.META
+        """
+        r = wsgi_request(environ)
+        return self._bot_check('bot_check_wsgi', ip if ip is not None else r['ip'], r['headers'], r['method'], r['url'],
+                               http_version, tls)
+
+    def bot_check_asgi(
+        self,
+        scope: Mapping[str, Any],
+        *,
+        ip: Optional[str] = None,
+        http_version: Optional[str] = None,
+        tls: Optional[Mapping[str, str]] = None,
+    ) -> BotCheckResult:
+        """``bot_check()`` for the request behind an ASGI scope: Starlette's or
+        FastAPI's ``request.scope`` (http or websocket). The headers go in the
+        order received; the address is the scope's ``client``, the URL the
+        host and path. The scope's ``http_version`` is not sent: behind a
+        proxy it is the proxy's, not the visitor's. The call blocks: from an
+        ``async def`` endpoint, run it in a thread
+        (``await run_in_threadpool(device_risk.bot_check_asgi, request.scope)``).
+
+        :param scope: the ASGI scope.
+        :param ip: the visitor's address when the scope's client is your proxy's.
+        :param http_version: what your edge saw (``1.0``, ``1.1``, ``2``, ``3``), when it tells you.
+        :param tls: what your edge saw: ``{'ciphers': ..., 'ja4': ...}``.
+        """
+        r = asgi_request(scope)
+        return self._bot_check('bot_check_asgi', ip if ip is not None else r['ip'], r['headers'], r['method'], r['url'],
+                               http_version, tls)
+
+    def _bot_check(self, fn: str, ip: Any, headers: Any, method: Any, url: Any, http_version: Any, tls: Any) -> BotCheckResult:
+        body = bot_check_body(fn, ip, headers, method, url, http_version, tls)
+        return parse_device_risk_bot_check(self._http.post('/device-risk/bot-check', body))

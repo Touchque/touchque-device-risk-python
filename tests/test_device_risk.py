@@ -1,15 +1,33 @@
 """Device risk against the shared fake Touchque API: the report goes through
 untouched and the answer fails toward asking. Same scenarios as the Node
 Device Risk SDK's tests."""
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from touchque_device_risk import (
-    Config, DeviceRiskWebhookEvents, TouchqueAPIException, TouchqueDeviceRisk, parse_device_risk_check,
+    Config, DEVICE_RISK_NETWORK_KINDS, DeviceRiskWebhookEvents, TouchqueAPIException, TouchqueDeviceRisk, parse_device_risk_check,
 )
 from touchque_device_risk.exceptions import TouchqueConfigException
 from .fake_api import fake_api  # noqa: F401 (fixture)
 
 VISITOR = 'tqv_fakeVisitor00000001'
+# A network as a server with the kind of network sends it (a documentation AS number).
+NETWORK = {
+    'countryCode': 'DE', 'region': 'Berlin', 'city': 'Berlin', 'accuracyKm': 20, 'timeZone': 'Europe/Berlin',
+    'asn': 64500, 'asnOrg': 'Example University', 'type': 'isp', 'tor': False, 'hosting': False, 'hostingProvider': None,
+    'proxy': False, 'timezoneMismatch': False,
+    'kind': 'education', 'kindSource': 'network', 'vpn': False,
+    'shared': True, 'sharedVisitors24h': 100, 'sharedAccounts24h': 10, 'lookAlikeMatching': False,
+}
+# A bot with every AI agent's marks on the page and the input only software sends.
+AGENT_BOT = {
+    'result': 'detected', 'type': 'ai_agent', 'agent': None, 'input': ['agent_pace'],
+    'tools': ['claude_agent', 'comet_agent', 'genspark_agent', 'browser_use', 'stagehand', 'skyvern'],
+    'reasons': ['tool_claude_agent', 'tool_comet_agent', 'tool_genspark_agent', 'tool_browser_use', 'tool_stagehand',
+                'tool_skyvern', 'agent_pace', 'headless_window', 'emulator', 'cdp', 'cdp_input', 'input_no_focus',
+                'insert_text_bulk', 'scripted_click'],
+}
 
 
 def _dr(fake_api):
@@ -119,6 +137,53 @@ def test_search_events_pages_with_the_opaque_cursor_and_sends_the_filters(fake_a
         dr.search_events(limit=101)
 
 
+def test_the_kind_of_network_and_the_shared_fields_come_through():
+    assert parse_device_risk_check({'report': 'ok', 'network': NETWORK})['network'] == NETWORK
+    vpn = {**NETWORK, 'kind': 'vpn', 'kindSource': 'address', 'vpn': True, 'shared': False, 'sharedVisitors24h': 1,
+           'sharedAccounts24h': None, 'lookAlikeMatching': True}
+    assert parse_device_risk_check({'network': vpn})['network'] == vpn
+    # A kind added in a later minor version comes through as it is.
+    assert parse_device_risk_check({'network': {**NETWORK, 'kind': 'satellite'}})['network']['kind'] == 'satellite'
+    # Not classified, not counted, or about another address: None, as it came.
+    unset = {**NETWORK, **dict.fromkeys(('kind', 'kindSource', 'vpn', 'shared', 'sharedVisitors24h', 'sharedAccounts24h',
+                                         'lookAlikeMatching'))}
+    assert parse_device_risk_check({'network': unset})['network'] == unset
+    # An older server sends none of them and none is made up; its relay and proxy flag still come through.
+    older = {'countryCode': 'DE', 'type': 'relay', 'tor': False, 'hosting': False, 'proxy': True, 'timezoneMismatch': None}
+    assert parse_device_risk_check({'network': older})['network'] == older
+
+
+def test_the_network_kinds_are_the_apis_list():
+    assert DEVICE_RISK_NETWORK_KINDS == ('residential', 'mobile_carrier', 'education', 'business', 'public_wifi', 'hosting',
+                                         'proxy', 'vpn', 'tor', 'relay', 'unknown')
+
+
+def test_an_ai_agent_on_the_page_comes_through_in_bot():
+    assert parse_device_risk_check({'report': 'ok', 'bot': AGENT_BOT})['bot'] == AGENT_BOT
+
+
+def test_search_events_sends_the_network_kind_and_shared_filters(fake_api):
+    dr = _dr(fake_api)
+    dr.search_events(kind='sign_up', network_kind='vpn', shared=True)
+    assert fake_api.last_device_risk_search() == {'kind': 'sign_up', 'networkKind': 'vpn', 'shared': 'true'}
+    page = dr.search_events(network_kind='education', shared=False, limit=2)
+    assert fake_api.last_device_risk_search() == {'networkKind': 'education', 'shared': 'false', 'limit': '2'}
+    assert isinstance(page['events'], list)
+    dr.search_events(network_kind='', shared=None)
+    assert fake_api.last_device_risk_search() == {}
+
+
+def test_search_events_pass_the_new_network_and_bot_fields_through_and_send_a_newer_kind_as_it_is():
+    resp = MagicMock(status_code=200, headers={})
+    resp.json.return_value = {'events': [{'requestId': 'dre_fakeEvent00000000004', 'network': NETWORK, 'bot': AGENT_BOT}],
+                              'nextCursor': None, 'from': '2026-11-19T00:00:00.000Z', 'to': '2026-11-26T00:00:00.000Z'}
+    dr = TouchqueDeviceRisk(Config(api_key='tq_test_key', api_secret='test_secret', base_url='https://api.touchque.com'))
+    with patch('touchque_device_risk.http_client.requests.get', return_value=resp) as get:
+        page = dr.search_events(network_kind='satellite', shared=False)
+    assert get.call_args.args[0] == 'https://api.touchque.com/device-risk/events?networkKind=satellite&shared=false'
+    assert page['events'][0]['network'] == NETWORK and page['events'][0]['bot'] == AGENT_BOT
+
+
 def test_a_wrong_secret_is_refused_by_the_api(fake_api):
     wrong = TouchqueDeviceRisk(Config(api_key='tq_test_key', api_secret='not_the_secret', base_url=fake_api.base_url))
     with pytest.raises(TouchqueAPIException) as e:
@@ -140,3 +205,27 @@ def test_the_client_reads_the_environment_and_never_shows_the_secret(monkeypatch
 def test_webhook_event_names():
     assert DeviceRiskWebhookEvents.DEVICE_RISK_SIGNAL == 'DEVICE_RISK_SIGNAL'
     assert DeviceRiskWebhookEvents.DEVICE_RISK_ALERT == 'DEVICE_RISK_ALERT'
+
+
+def test_visitor_mark_is_the_mark_applied_step_up_always_trusted_only_on_a_key_or_sid_match(fake_api):
+    dr = _dr(fake_api)
+    key_match, trait_match = 'dre_' + 'a' * 22, 'dre_flagged' + 'a' * 15
+    v = dr.check(key_match)['visitor']
+    assert (v['status'], v['mark']) == ('none', None)
+    fake_api.opts(deviceMark='trusted')
+    v = dr.check(key_match)['visitor']
+    assert (v['status'], v['mark'], v['matchedBy']) == ('trusted', 'trusted', 'key')
+    v = dr.check(trait_match)['visitor']
+    assert (v['status'], v['mark'], v['matchedBy']) == ('trusted', None, 'traits')
+    v = dr.get_event(key_match)['visitor']
+    assert (v['status'], v['mark']) == ('trusted', 'trusted')
+    fake_api.opts(deviceMark='step_up')
+    v = dr.check(trait_match)['visitor']
+    assert (v['status'], v['mark']) == ('step_up', 'step_up')
+
+
+def test_an_unknown_visitor_mark_reads_as_none_and_an_older_answer_has_none():
+    assert parse_device_risk_check({'visitor': {'status': 'trusted', 'mark': 'admin'}})['visitor'] == {'status': 'trusted', 'mark': None}
+    assert parse_device_risk_check({'visitor': {'status': 'step_up', 'mark': 'step_up'}})['visitor']['mark'] == 'step_up'
+    assert 'mark' not in parse_device_risk_check({'visitor': {'status': 'none'}})['visitor']
+    assert parse_device_risk_check({'visitor': 'x'})['visitor'] is None

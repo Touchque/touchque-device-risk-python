@@ -8,8 +8,9 @@ from .http_client import HttpClient
 class TouchqueDeviceRisk(DeviceRisk):
     """
     The Touchque Device Risk client: ``check``, ``get_event``,
-    ``search_events`` and ``activity``, signed with your Touchque API key and
-    secret (the same key your other Touchque SDKs use).
+    ``search_events``, ``activity`` and ``bot_check`` (with ``bot_check_wsgi``
+    and ``bot_check_asgi``), signed with your Touchque API key and secret (the
+    same key your other Touchque SDKs use).
 
         # .env: TQ_API_KEY=tq_...  TQ_API_SECRET=...
         device_risk = TouchqueDeviceRisk()                                    # from the environment
