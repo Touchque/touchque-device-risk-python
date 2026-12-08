@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="touchque-device-risk",
-    version="1.1.0",
+    version="1.2.0",
     description="Official Python server SDK for Touchque Device Risk: check a browser's identification, read and search identifications, report site activity",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
