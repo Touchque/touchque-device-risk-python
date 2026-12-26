@@ -13,7 +13,7 @@ from .config import Config
 from .exceptions import TouchqueNetworkException, api_exception
 from .request_id import REQUEST_ID_HEADER, answered_request_id, outgoing_request_id
 
-SDK_VERSION = '1.2.0'
+SDK_VERSION = '1.2.1'
 
 
 def _query_value(value: Any) -> Any:
